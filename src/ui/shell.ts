@@ -334,7 +334,7 @@ export const shell = `
         </div>
         <div class="row">
           <span class="label" data-text="起動スクリプト"></span>
-          <input id="cfg-tts-script" class="input" type="text" placeholder=".bat / .exe (任意)" />
+          <input id="cfg-tts-script" class="input" type="text" placeholder=".bat / .exe / .command / .sh (任意)" />
           <button id="btn-pick-tts-script" class="btn" data-text="選択"></button>
         </div>
         <div class="row">

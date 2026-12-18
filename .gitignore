@@ -28,3 +28,6 @@ models/**
 .DS_Store
 Thumbs.db
 *.log
+
+# Local wiki, a plain folder of docs that git leaves out (Negen's .wiki shape)
+/.wiki

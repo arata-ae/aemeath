@@ -42,7 +42,10 @@ export class SystemAudioBeatDetector {
       });
 
       const audioTracks = stream.getAudioTracks();
-      if (audioTracks.length === 0) {
+      // On macOS a missing Screen & System Audio Recording permission (or a
+      // missing NSAudioCaptureUsageDescription) yields an ended audio track
+      // rather than an error. Treat that as no audio instead of showing "ON".
+      if (audioTracks.length === 0 || audioTracks.some((t) => t.readyState === 'ended')) {
         stream.getTracks().forEach((t) => t.stop());
         return { ok: false, error: 'システム音声トラックを取得できませんでした' };
       }

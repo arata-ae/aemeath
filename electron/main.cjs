@@ -9,6 +9,7 @@ const APP_ROOT = path.resolve(__dirname, '..');
 const { APP_ICONS, resolveAppIconPaths } = require('./app-icons.cjs');
 const {loadConfig, saveConfig, languages} = require('./config.cjs');
 const {translate} = require('./i18n.cjs');
+const {llamaServerName, ttsLauncherNames, ttsLaunchSpec, ttsPickerExtensions, ollamaCandidates} = require('./launchers.cjs');
 const tr = key => translate(loadConfig().uiLang, key);
 let refreshTray = () => {};
 let geometryTimer;
@@ -22,8 +23,9 @@ function isOnTouchDisplay(win) {
     const d = screen.getDisplayMatching(win.getBounds());
     const primaryId = screen.getPrimaryDisplay().id;
     // Electron on Windows often reports touchSupport='unknown' for USB HID secondary touchscreens (e.g. HYTE Y70 Touch);
-    // treat both explicit touchSupport='available' and portrait secondary displays as touch-ready.
-    return d.touchSupport === 'available' || (d.id !== primaryId && d.bounds.height > d.bounds.width);
+    // treat both explicit touchSupport='available' and (on Windows) portrait secondary displays as touch-ready.
+    return d.touchSupport === 'available' ||
+      (process.platform === 'win32' && d.id !== primaryId && d.bounds.height > d.bounds.width);
   } catch {
     return false;
   }
@@ -90,10 +92,19 @@ function toPetFileUrl(filePath) {
   return `pet-file://local/${encodeURI(normalized)}`;
 }
 
+function applyDockIcon(iconId) {
+  if (process.platform !== 'darwin' || !app.dock) return;
+  try {
+    app.dock.setIcon(resolveAppIconPaths(APP_ROOT, iconId).png);
+  } catch (err) {
+    console.error('Failed to update dock icon:', err);
+  }
+}
+
 function applyAppIcon(iconId) {
   const paths = resolveAppIconPaths(APP_ROOT, iconId);
   const trayPath = fs.existsSync(paths.png) ? paths.png : ICON_PNG;
-  const winPath = fs.existsSync(paths.ico) ? paths.ico : trayPath;
+  const winPath = process.platform === 'win32' && fs.existsSync(paths.ico) ? paths.ico : trayPath;
   if (tray && typeof tray.setImage === 'function' && fs.existsSync(trayPath)) {
     try {
       tray.setImage(nativeImage.createFromPath(trayPath).resize({ width: 32, height: 32 }));
@@ -101,7 +112,8 @@ function applyAppIcon(iconId) {
       console.error('Failed to update tray icon:', err);
     }
   }
-  if (fs.existsSync(winPath)) {
+  if (process.platform === 'darwin') applyDockIcon(iconId);
+  if (process.platform !== 'darwin' && fs.existsSync(winPath)) {
     try {
       const winImg = nativeImage.createFromPath(winPath);
       if (controlWindow && !controlWindow.isDestroyed() && typeof controlWindow.setIcon === 'function') {
@@ -142,6 +154,7 @@ protocol.registerSchemesAsPrivileged([
 
 
 let tray = null;
+let trayMenu = null;
 let ollamaChild = null;
 let isQuitting = false;
 let forceQuit = false;
@@ -385,7 +398,9 @@ function syncWindows(fade = false) {
   clearTimeout(hideTimer);
   const visible = visibility(state);
   if (visible.pet) restore(petWindow);
-  else if (fade && !state.appHidden) hideTimer = setTimeout(() => petWindow.hide(), 260);
+  else if (fade && !state.appHidden) hideTimer = setTimeout(() => {
+    if (petWindow && !petWindow.isDestroyed()) petWindow.hide();
+  }, 260);
   else petWindow.hide();
   if (visible.control) restore(controlWindow);
   else controlWindow.hide();
@@ -473,6 +488,7 @@ function redock() {
   queueBounds(controlWindow);
 }
 function recoverDisplays() {
+  if (!petWindow || petWindow.isDestroyed() || !controlWindow || controlWindow.isDestroyed()) return;
   const pet = petWindow.getBounds();
   const petWork = screen.getDisplayMatching(pet).workArea;
   const cx = pet.x + pet.width / 2;
@@ -606,16 +622,27 @@ function createTray() {
         click: () => beginGracefulQuit()
       }
     ]);
-    tray.setContextMenu(menu);
+    if (process.platform === 'darwin') {
+      // macOS does not emit Tray 'click' once a context menu is attached.
+      // Keep the menu for right-click so a left click can still toggle the panel.
+      trayMenu = menu;
+    } else {
+      tray.setContextMenu(menu);
+    }
   };
 
   refreshTray = updateMenu;
   updateMenu();
   tray.on('click', () => state.gameMode || state.appHidden || state.petHidden || controlWindow.isMinimized() ? revealWindow() : toggleControl());
+  if (process.platform === 'darwin') {
+    tray.on('right-click', () => {
+      if (trayMenu) tray.popUpContextMenu(trayMenu);
+    });
+  }
 }
 
 const LLAMA_CPP_DIR = process.env.LLAMA_CPP_DIR || '';
-const LLAMA_SERVER_EXE = LLAMA_CPP_DIR ? path.join(LLAMA_CPP_DIR, 'llama-cpp', 'llama-server.exe') : '';
+const LLAMA_SERVER_EXE = LLAMA_CPP_DIR ? path.join(LLAMA_CPP_DIR, 'llama-cpp', llamaServerName()) : '';
 const LLAMA_MODEL_PATH = LLAMA_CPP_DIR ? path.join(LLAMA_CPP_DIR, 'models', 'model.gguf') : '';
 
 function isCloudLlmUrl(urlStr) {
@@ -677,9 +704,8 @@ function startLocalLlm() {
       return { ok: true };
     }
 
-    const localAppData = process.env.LOCALAPPDATA || '';
-    const ollamaExe = path.join(localAppData, 'Programs', 'Ollama', 'ollama.exe');
-    const cmd = fs.existsSync(ollamaExe) ? ollamaExe : 'ollama';
+    const ollamaExe = ollamaCandidates().find((candidate) => fs.existsSync(candidate));
+    const cmd = ollamaExe || 'ollama';
     const child = spawn(cmd, ['serve'], {
       windowsHide: true,
       detached: true,
@@ -720,6 +746,17 @@ function stopLocalLlm() {
   }
 }
 
+function spawnTtsLauncher(spec, cwd, env) {
+  const child = spawn(spec.command, spec.args, {cwd, env, detached: true, stdio: 'ignore'});
+  // Electron is a GUI app, so a missing launcher must surface in the app rather
+  // than as an unhandled 'error' event in the main process.
+  if (child && typeof child.on === 'function') {
+    child.on('error', (err) => console.error('TTS launcher failed:', err.message));
+  }
+  if (child && typeof child.unref === 'function') child.unref();
+  return child;
+}
+
 function launchGptSovitsApi() {
   const cfg = loadConfig();
   const activeProfile = Array.isArray(cfg.ttsProfiles)
@@ -738,27 +775,17 @@ function launchGptSovitsApi() {
 
   if (customScript && fs.existsSync(customScript)) {
     const cwd = dir && fs.existsSync(dir) ? dir : path.dirname(customScript);
-    const isExe = /\.exe$/i.test(customScript);
-    const child = isExe
-      ? spawn(customScript, [], { cwd, env, detached: true, stdio: 'ignore' })
-      : spawn('cmd.exe', ['/c', 'start', '""', customScript], { cwd, env, detached: true, stdio: 'ignore' });
-    child.unref();
+    spawnTtsLauncher(ttsLaunchSpec(customScript), cwd, env);
     return { ok: true };
   }
 
   if (dir) {
     try {
       if (fs.statSync(dir).isDirectory()) {
-        for (const scriptName of ['start-irodori-api.bat', 'start-tts.bat']) {
-          const directBat = path.join(dir, scriptName);
-          if (fs.existsSync(directBat)) {
-            const child = spawn('cmd.exe', ['/c', 'start', '""', directBat], {
-              cwd: dir,
-              env,
-              detached: true,
-              stdio: 'ignore'
-            });
-            child.unref();
+        for (const scriptName of ttsLauncherNames()) {
+          const launcher = path.join(dir, scriptName);
+          if (fs.existsSync(launcher)) {
+            spawnTtsLauncher(ttsLaunchSpec(launcher), dir, env);
             return { ok: true };
           }
         }
@@ -767,17 +794,12 @@ function launchGptSovitsApi() {
       // Missing or inaccessible installation. Fall through to default launcher.
     }
   }
+  if (process.platform !== 'win32') return { ok: false, error: tr('missingScript') };
   const batPath = path.join(APP_ROOT, 'start-gpt-sovits-api.bat');
   if (!fs.existsSync(batPath)) {
     return { ok: false, error: tr('missingScript') };
   }
-  const child = spawn('cmd.exe', ['/c', 'start', '""', batPath], {
-    cwd: APP_ROOT,
-    env,
-    detached: true,
-    stdio: 'ignore'
-  });
-  child.unref();
+  spawnTtsLauncher(ttsLaunchSpec(batPath), APP_ROOT, env);
   return { ok: true };
 }
 
@@ -885,6 +907,33 @@ function resizeWindowAnchored(win, nextW, nextH) {
   }
 }
 
+function installApplicationMenu() {
+  if (process.platform !== 'darwin') {
+    Menu.setApplicationMenu(null);
+    return;
+  }
+  // macOS routes the standard editing and quit shortcuts through the application
+  // menu. With no menu there is no Cmd+C/V/X/A/Z or Cmd+Q in any text field.
+  Menu.setApplicationMenu(Menu.buildFromTemplate([
+    {
+      label: 'Aemeath',
+      submenu: [
+        { role: 'about' },
+        { type: 'separator' },
+        { role: 'services' },
+        { type: 'separator' },
+        { role: 'hide' },
+        { role: 'hideOthers' },
+        { role: 'unhide' },
+        { type: 'separator' },
+        { role: 'quit' }
+      ]
+    },
+    { role: 'editMenu' },
+    { role: 'windowMenu' }
+  ]));
+}
+
 function createWindow() {
   warmupFrameWorker?.();
   const cfg = loadConfig();
@@ -898,13 +947,15 @@ function createWindow() {
   const initial = anchoredBounds({x, y, width:w, height:h}, w, h, display.workArea);
   lockedSize.pet = { width: initial.width, height: initial.height };
   syncPetAnchor(initial);
-  Menu.setApplicationMenu(null);
+  installApplicationMenu();
 
   const initIcon = resolveAppIconPaths(APP_ROOT, cfg.appIcon);
   const options = {
     ...initial,
     title: '',
-    icon: fs.existsSync(initIcon.ico) ? initIcon.ico : (fs.existsSync(initIcon.png) ? initIcon.png : ICON_PNG),
+    icon: process.platform === 'win32' && fs.existsSync(initIcon.ico)
+      ? initIcon.ico
+      : (fs.existsSync(initIcon.png) ? initIcon.png : ICON_PNG),
     transparent: true,
     frame: false,
     roundedCorners: false,
@@ -935,6 +986,13 @@ function createWindow() {
   });
   for (const [win, role] of [[petWindow,'pet'],[controlWindow,'control']]) {
     if (state.alwaysOnTop) win.setAlwaysOnTop(true,'screen-saver');
+    // A macOS window stays on one Space by default: without this the pet and its
+    // panel disappear when the user changes Space. We do not ask for
+    // visibleOnFullScreen: Electron implements that by hiding the Dock, which
+    // also takes away the menu bar and the Cmd+C/V menu roles the app needs.
+    if (process.platform === 'darwin') {
+      win.setVisibleOnAllWorkspaces(true, {visibleOnFullScreen: false, skipTransformProcessType: true});
+    }
     win.setIgnoreMouseEvents(true,{forward:true});
     for (const event of ['show','hide','minimize','restore']) win.on(event,publish);
     win.on('close', e => {
@@ -968,7 +1026,7 @@ function createWindow() {
   syncWindows();
   syncPetTouchMode();
   setTimeout(() => {
-    if (!petWindow.isDestroyed() && !controlWindow.isDestroyed()) {
+    if (process.platform === 'win32' && !petWindow.isDestroyed() && !controlWindow.isDestroyed()) {
       void stripWin32Caption([petWindow, controlWindow]);
     }
   }, 120);
@@ -1020,6 +1078,7 @@ app.whenReady().then(() => {
 
   createWindow();
   createTray();
+  applyDockIcon(loadConfig().appIcon);
 
   // Enable seamless Windows system audio loopback capture for beat reaction (no picker dialog)
   session.defaultSession.setDisplayMediaRequestHandler(async (_request, callback) => {
@@ -1273,7 +1332,10 @@ app.whenReady().then(() => {
   ipcMain.handle('pick-tts-script', async () => {
     const result = await dialog.showOpenDialog(controlWindow, {
       title: tr('engineDir'),
-      filters: [{ name: 'Launch Script / Executable', extensions: ['bat', 'cmd', 'exe', 'ps1'] }],
+      filters: [
+        { name: 'Launch Script / Executable', extensions: ttsPickerExtensions() },
+        { name: 'All Files', extensions: ['*'] }
+      ],
       properties: ['openFile']
     });
     return result.canceled ? null : result.filePaths[0] || null;
@@ -1675,7 +1737,8 @@ app.whenReady().then(() => {
   });
 
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    if (petWindow && !petWindow.isDestroyed()) revealWindow();
+    else if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
 });
 
@@ -1685,7 +1748,18 @@ app.on('will-quit', () => {
   globalShortcut.unregisterAll();
 });
 
-app.on('before-quit', () => {
+app.on('before-quit', (event) => {
+  if (!forceQuit) {
+    // Cmd+Q, the Dock's Quit and session logout call app.quit(), which would
+    // close the windows before the farewell. Cancel this attempt and begin the
+    // same graceful quit that the tray item and the window close use.
+    event.preventDefault();
+    // If there is nothing to bid farewell to (no panel, a hidden pet or app),
+    // beginGracefulQuit calls app.quit() at once. Calling it synchronously while
+    // this before-quit is being prevented is ignored, so start on the next tick.
+    setImmediate(beginGracefulQuit);
+    return;
+  }
   flushBounds();
   if (menuHostWindow && !menuHostWindow.isDestroyed()) {
     menuHostWindow.destroy();
